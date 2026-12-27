@@ -256,7 +256,10 @@ export function useFilePrint() {
       }
 
       // Convert to thermal printer format (1-bit dithered)
-      const thermalData = imageDataToThermalFormat(imageData)
+      const thermalData = imageDataToThermalFormat(imageData, {
+        dither: false,
+        threshold: 175
+      })
 
       // Encode and print
       const encoder = createEncoder()

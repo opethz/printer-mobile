@@ -251,31 +251,27 @@ export class BluetoothService {
       throw new Error('No printer connected')
     }
 
-    logger.info(TAG, `Writing ${data.length} bytes...`)
-
     try {
-      // Use negotiated MTU for chunk size (minus 3 bytes for ATT header)
-      const chunkSize = Math.min(this.negotiatedMtu - 3, 512)
+      // Ukuran paket aman untuk printer thermal BLE (hindari overflow & pemotongan MTU)
+      const chunkSize = 128
       const totalChunks = Math.ceil(data.length / chunkSize)
 
       logger.debug(TAG, `Sending in ${totalChunks} chunks of ${chunkSize} bytes`)
 
       for (let i = 0; i < data.length; i += chunkSize) {
         const chunk = data.slice(i, Math.min(i + chunkSize, data.length))
-        // Convert Uint8Array to DataView for BleClient
         const dataView = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength)
 
-        // Try writeWithoutResponse first (faster), fall back to write
+        // Gunakan write (dengan ACK/flow-control) dulu agar buffer printer tidak jebol
         try {
-          await BleClient.writeWithoutResponse(
+          await BleClient.write(
             this.connectedDeviceId,
             this.serviceUUID,
             this.characteristicUUID,
             dataView
           )
         } catch {
-          // Fallback to regular write if writeWithoutResponse not supported
-          await BleClient.write(
+          await BleClient.writeWithoutResponse(
             this.connectedDeviceId,
             this.serviceUUID,
             this.characteristicUUID,
@@ -283,9 +279,8 @@ export class BluetoothService {
           )
         }
 
-        // Minimal delay - BLE stack handles flow control
         if (i + chunkSize < data.length) {
-          await this.delay(1)
+          await this.delay(15)
         }
       }
       logger.info(TAG, 'Write complete')

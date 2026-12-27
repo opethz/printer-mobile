@@ -105,23 +105,26 @@ class EscPosEncoder {
      * @param height Image height in pixels
      */
     fun image(imageData: ByteArray, width: Int, height: Int): EscPosEncoder {
-        // Calculate width in bytes (8 pixels per byte)
         val widthBytes = (width + 7) / 8
-
-        // GS v 0 command parameters
         val xL = widthBytes and 0xFF
         val xH = (widthBytes shr 8) and 0xFF
-        val yL = height and 0xFF
-        val yH = (height shr 8) and 0xFF
+        val stripHeight = 12
 
-        // GS v 0 mode xL xH yL yH [image data]
-        // mode 0 = normal mode
-        buffer.write(byteArrayOf(
-            GS, 0x76, 0x30, 0x00,
-            xL.toByte(), xH.toByte(), yL.toByte(), yH.toByte()
-        ))
-        buffer.write(imageData)
+        var y = 0
+        while (y < height) {
+            val stripH = minOf(stripHeight, height - y)
+            val yL = stripH and 0xFF
+            val yH = (stripH shr 8) and 0xFF
 
+            buffer.write(byteArrayOf(GS, 0x76, 0x30, 0x00, xL.toByte(), xH.toByte(), yL.toByte(), yH.toByte()))
+
+            val start = y * widthBytes
+            val length = minOf(stripH * widthBytes, imageData.size - start)
+            if (length > 0) {
+                buffer.write(imageData, start, length)
+            }
+            y += stripHeight
+        }
         return this
     }
 

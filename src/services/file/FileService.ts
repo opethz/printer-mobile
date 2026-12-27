@@ -121,7 +121,12 @@ export function formatFileSize(bytes: number): string {
 /**
  * Convert ImageData to 1-bit thermal printer format using Floyd-Steinberg dithering
  */
-export function imageDataToThermalFormat(imageData: ImageData): { data: Uint8Array; width: number; height: number } {
+export function imageDataToThermalFormat(
+  imageData: ImageData,
+  options?: { dither?: boolean; threshold?: number }
+): { data: Uint8Array; width: number; height: number } {
+  const dither = options?.dither ?? true
+  const threshold = options?.threshold ?? 128
   const { width, height, data } = imageData
 
   // Convert to grayscale array
@@ -130,56 +135,51 @@ export function imageDataToThermalFormat(imageData: ImageData): { data: Uint8Arr
     const r = data[i * 4] ?? 0
     const g = data[i * 4 + 1] ?? 0
     const b = data[i * 4 + 2] ?? 0
-    // Luminance formula
     grayscale[i] = 0.299 * r + 0.587 * g + 0.114 * b
   }
 
-  // Floyd-Steinberg dithering
-  const threshold = 128
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const idx = y * width + x
-      const oldPixel = grayscale[idx] ?? 0
-      const newPixel = oldPixel < threshold ? 0 : 255
-      grayscale[idx] = newPixel
-      const error = oldPixel - newPixel
+  if (dither) {
+    // Floyd-Steinberg dithering (bagus untuk foto/gradasi)
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = y * width + x
+        const oldPixel = grayscale[idx] ?? 0
+        const newPixel = oldPixel < threshold ? 0 : 255
+        grayscale[idx] = newPixel
+        const error = oldPixel - newPixel
 
-      // Distribute error to neighbors
-      if (x + 1 < width) {
-        const nextIdx = idx + 1
-        grayscale[nextIdx] = (grayscale[nextIdx] ?? 0) + error * 7 / 16
-      }
-      if (y + 1 < height) {
-        const nextRowBase = (y + 1) * width
-        if (x > 0) {
-          const leftIdx = nextRowBase + (x - 1)
-          grayscale[leftIdx] = (grayscale[leftIdx] ?? 0) + error * 3 / 16
-        }
-        const centerIdx = nextRowBase + x
-        grayscale[centerIdx] = (grayscale[centerIdx] ?? 0) + error * 5 / 16
         if (x + 1 < width) {
-          const rightIdx = nextRowBase + (x + 1)
-          grayscale[rightIdx] = (grayscale[rightIdx] ?? 0) + error * 1 / 16
+          const nextIdx = idx + 1
+          grayscale[nextIdx] = (grayscale[nextIdx] ?? 0) + error * 7 / 16
+        }
+        if (y + 1 < height) {
+          if (x > 0) {
+            const leftIdx = (y + 1) * width + (x - 1)
+            grayscale[leftIdx] = (grayscale[leftIdx] ?? 0) + error * 3 / 16
+          }
+          const centerIdx = (y + 1) * width + x
+          grayscale[centerIdx] = (grayscale[centerIdx] ?? 0) + error * 5 / 16
+          if (x + 1 < width) {
+            const rightIdx = (y + 1) * width + (x + 1)
+            grayscale[rightIdx] = (grayscale[rightIdx] ?? 0) + error * 1 / 16
+          }
         }
       }
     }
   }
 
-  // Convert to packed 1-bit format (8 pixels per byte)
-  // For thermal printers: 1 = black (print), 0 = white (no print)
+  // Pack 8 pixels per byte (MSB first)
   const widthBytes = Math.ceil(width / 8)
   const output = new Uint8Array(widthBytes * height)
 
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const idx = y * width + x
-      const byteIdx = y * widthBytes + Math.floor(x / 8)
-      const bitIdx = 7 - (x % 8)
-
-      // Black pixels (grayscale < 128) should be printed (bit = 1)
-      const pixel = grayscale[idx] ?? 0
-      if (pixel < 128) {
-        output[byteIdx] = (output[byteIdx] ?? 0) | (1 << bitIdx)
+      const pixel = grayscale[idx] ?? 255
+      if (pixel < threshold) {
+        const byteIdx = y * widthBytes + (x >> 3)
+        const bitMask = 1 << (7 - (x & 7))
+        output[byteIdx] = (output[byteIdx] ?? 0) | bitMask
       }
     }
   }

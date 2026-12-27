@@ -29,10 +29,10 @@ class BluetoothPrinterManager(private val context: Context) {
 
         // Chunk size for writing data (bytes)
         // Larger chunks = faster printing, most BT SPP can handle 8-16KB
-        private const val CHUNK_SIZE = 8192
+        private const val CHUNK_SIZE = 1024
 
         // Delay between chunks (ms) - minimal delay, printer buffer handles flow control
-        private const val CHUNK_DELAY_MS = 2L
+        private const val CHUNK_DELAY_MS = 20L
     }
 
     init {

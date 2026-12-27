@@ -238,15 +238,20 @@ export class EscPosEncoder {
     const widthBytes = Math.ceil(width / 8)
     const xL = widthBytes & 0xFF
     const xH = (widthBytes >> 8) & 0xFF
-    const yL = height & 0xFF
-    const yH = (height >> 8) & 0xFF
+    const STRIP_HEIGHT = 24
 
-    // GS v 0 mode xL xH yL yH [image data]
-    this.buffer.push(GS, 0x76, 0x30, 0x00, xL, xH, yL, yH)
-    // Push one at a time instead of spreading: a single raster page can be tens of thousands
-    // of bytes, and argument spread has an element limit that throws RangeError.
-    for (const byte of imageData) {
-      this.buffer.push(byte)
+    for (let y = 0; y < height; y += STRIP_HEIGHT) {
+      const stripH = Math.min(STRIP_HEIGHT, height - y)
+      const yL = stripH & 0xFF
+      const yH = (stripH >> 8) & 0xFF
+
+      this.buffer.push(GS, 0x76, 0x30, 0x00, xL, xH, yL, yH)
+
+      const start = y * widthBytes
+      const end = Math.min(imageData.length, start + stripH * widthBytes)
+      for (let i = start; i < end; i++) {
+        this.buffer.push(imageData[i] ?? 0)
+      }
     }
     return this
   }
