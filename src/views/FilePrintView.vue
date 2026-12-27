@@ -25,6 +25,7 @@ const {
   loadingMessage,
   isPrinting,
   printProgress,
+  printStatus,
   error,
   activeIncomingJob,
   autoPrintCompletedJob,
@@ -40,6 +41,7 @@ const {
   selectAllPages,
   deselectAllPages,
   printSelected,
+  cancelPrint,
   clearFile,
   setActiveIncomingJob,
   markAutoPrintCompleted
@@ -369,7 +371,7 @@ watch(() => incoming.job, () => {
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"/>
         </svg>
         <span v-if="isPrinting">
-          Printing {{ printProgress.current }}/{{ printProgress.total }}...
+          {{ printStatus || `Printing ${printProgress.current}/${printProgress.total}...` }}
         </span>
         <span v-else-if="isTextFile">Print Text</span>
         <span v-else>
@@ -385,7 +387,7 @@ watch(() => incoming.job, () => {
           <div class="w-16 h-16 border-4 border-primary-200 border-t-primary-600 rounded-full animate-spin mx-auto mb-4"></div>
           <p class="font-medium text-gray-900 mb-2">Printing...</p>
           <p class="text-sm text-gray-500">
-            Page {{ printProgress.current }} of {{ printProgress.total }}
+            {{ printStatus || `Page ${printProgress.current} of ${printProgress.total}` }}
           </p>
           <div class="mt-4 bg-gray-200 rounded-full h-2 overflow-hidden">
             <div
@@ -393,6 +395,12 @@ watch(() => incoming.job, () => {
               :style="{ width: `${(printProgress.current / printProgress.total) * 100}%` }"
             ></div>
           </div>
+          <button
+            @click="cancelPrint"
+            class="mt-4 btn btn-outline text-sm w-full"
+          >
+            Cancel
+          </button>
         </div>
       </div>
     </div>

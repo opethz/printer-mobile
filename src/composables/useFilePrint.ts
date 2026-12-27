@@ -31,6 +31,9 @@ export interface PageItem {
   height: number
 }
 
+const INTER_PAGE_DELAY_80MM_MS = 3000
+const INTER_PAGE_DELAY_58MM_MS = 1500
+
 // Persistent session state shared across route transitions so leaving FilePrintView to
 // connect a printer never drops the loaded document, thumbnails, or PDF handle.
 const selectedFile = shallowRef<SelectedFile | null>(null)
@@ -41,9 +44,41 @@ const isLoading = ref(false)
 const loadingMessage = ref('')
 const isPrinting = ref(false)
 const printProgress = ref({ current: 0, total: 0 })
+const printStatus = ref('')
 const error = ref<string | null>(null)
 const activeIncomingJob = shallowRef<IncomingJob | null>(null)
 const autoPrintCompletedJob = shallowRef<IncomingJob | null>(null)
+let printAbortController: AbortController | null = null
+let interPageTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearInterPageTimer() {
+  if (interPageTimer !== null) {
+    clearTimeout(interPageTimer)
+    interPageTimer = null
+  }
+}
+
+function waitForInterPageDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Print cancelled', 'AbortError'))
+      return
+    }
+
+    const onAbort = () => {
+      clearInterPageTimer()
+      reject(new DOMException('Print cancelled', 'AbortError'))
+    }
+
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    interPageTimer = setTimeout(() => {
+      interPageTimer = null
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+  })
+}
 
 export function useFilePrint() {
   const printerStore = usePrinterStore()
@@ -207,6 +242,17 @@ export function useFilePrint() {
   }
 
   /**
+   * Cancel an active multi-page print job and clear any pending inter-page delay timer.
+   */
+  function cancelPrint() {
+    clearInterPageTimer()
+    if (printAbortController) {
+      printAbortController.abort()
+      printAbortController = null
+    }
+  }
+
+  /**
    * Print selected pages, or the text body when a text file is loaded.
    *
    * Returns whether everything was handed to the printer. Callers that own a queued job need
@@ -215,7 +261,12 @@ export function useFilePrint() {
   async function printSelected(): Promise<boolean> {
     if (!canPrint.value || !selectedFile.value) return false
 
+    cancelPrint()
+    const controller = new AbortController()
+    printAbortController = controller
+
     isPrinting.value = true
+    printStatus.value = ''
     error.value = null
 
     try {
@@ -227,32 +278,50 @@ export function useFilePrint() {
       }
 
       printProgress.value = { current: 0, total: selectedCount.value }
-      await printRasterPages()
+      await printRasterPages(controller.signal)
       return true
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        error.value = 'Print cancelled'
+        console.log('[useFilePrint] Print cancelled by user')
+        return false
+      }
       error.value = err instanceof Error ? err.message : 'Print failed'
       console.error('[useFilePrint] Print error:', err)
       return false
     } finally {
+      clearInterPageTimer()
+      if (printAbortController === controller) {
+        printAbortController = null
+      }
       isPrinting.value = false
       printProgress.value = { current: 0, total: 0 }
+      printStatus.value = ''
     }
   }
 
   /**
    * Print the selected PDF pages / image as dithered raster.
    */
-  async function printRasterPages() {
+  async function printRasterPages(signal: AbortSignal) {
     if (!selectedFile.value) return
 
-    const paperWidth = settingsStore.settings.defaultPaperWidth === 58 ? 384 : 576 // dots
+    const is80mm = settingsStore.settings.defaultPaperWidth === 80
+    const paperWidth = is80mm ? 576 : 384 // dots
+    const interPageDelayMs = is80mm ? INTER_PAGE_DELAY_80MM_MS : INTER_PAGE_DELAY_58MM_MS
     const pagesToPrint = [...selectedPages.value]
 
-    for (let i = 0; i < pagesToPrint.length; i++) {
-      const page = pagesToPrint[i]
+    for (const [index, page] of pagesToPrint.entries()) {
+      if (signal.aborted) {
+        throw new DOMException('Print cancelled', 'AbortError')
+      }
+      if (!printerStore.isConnected) {
+        throw new Error('Printer disconnected')
+      }
       if (!page) continue
 
-      printProgress.value.current = i + 1
+      printProgress.value.current = index + 1
+      printStatus.value = ''
 
       let imageData: ImageData
 
@@ -278,16 +347,25 @@ export function useFilePrint() {
       encoder.feed(3)
 
       // Add cut between pages (except last)
-      if (i < pagesToPrint.length - 1 && settingsStore.settings.autoCut) {
+      if (index < pagesToPrint.length - 1 && settingsStore.settings.autoCut) {
         encoder.cut()
       }
 
       await write(encoder.encode())
 
-      // Small delay between pages
-      if (i < pagesToPrint.length - 1) {
-        await new Promise(resolve => setTimeout(resolve, 500))
+      // Wait between pages so printers with smaller buffers (e.g. Clabel CT320B)
+      // finish burning the previous label before receiving the next raster payload.
+      if (index < pagesToPrint.length - 1) {
+        if (!printerStore.isConnected) {
+          throw new Error('Printer disconnected')
+        }
+        printStatus.value = `Menunggu printer... (${index + 1}/${pagesToPrint.length})`
+        await waitForInterPageDelay(interPageDelayMs, signal)
       }
+    }
+
+    if (signal.aborted) {
+      throw new DOMException('Print cancelled', 'AbortError')
     }
 
     // Final cut if enabled
@@ -305,6 +383,7 @@ export function useFilePrint() {
    * Clear current file explicitly (or when an autoPrint job completed successfully).
    */
   async function clearFile() {
+    cancelPrint()
     selectedFile.value = null
     pages.value = []
     textContent.value = ''
@@ -333,6 +412,7 @@ export function useFilePrint() {
     loadingMessage,
     isPrinting,
     printProgress,
+    printStatus,
     error,
     activeIncomingJob,
     autoPrintCompletedJob,
@@ -353,6 +433,7 @@ export function useFilePrint() {
     selectAllPages,
     deselectAllPages,
     printSelected,
+    cancelPrint,
     clearFile,
     setActiveIncomingJob,
     markAutoPrintCompleted
