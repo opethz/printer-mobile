@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import type { Printer, BluetoothDevice, ConnectionState, PrintJob } from '@/types/printer'
-import { syncPrinterConfigToNative, setCurrentPrinterNative } from '@/services/native/PrinterConfigBridge'
+import { syncPrinterConfigToNative } from '@/services/native/PrinterConfigBridge'
 import { useSettingsStore } from './settings'
 
 const LAST_PRINTER_STORAGE_KEY = 'lastConnectedPrinter'
@@ -64,8 +64,8 @@ export const usePrinterStore = defineStore('printer', () => {
 
   function setCurrentPrinter(printer: Printer | null) {
     currentPrinter.value = printer
-    // Sync to native for Print Service
-    setCurrentPrinterNative(printer?.id ?? null)
+    // Sync full printer metadata (id, name, address, paperWidth, transport) to native configManager
+    syncToNative(printer?.id ?? null)
   }
 
   function setConnectionState(state: ConnectionState) {
@@ -116,11 +116,34 @@ export const usePrinterStore = defineStore('printer', () => {
     syncToNative()
   }
 
-  function syncToNative() {
+  function syncToNative(overrideCurrentPrinterId?: string | null) {
     const settingsStore = useSettingsStore()
+    const printersToSync: Printer[] = savedPrinters.value
+      .map(p => normalizeStoredPrinter(p))
+      .filter((p): p is Printer => p !== null)
+
+    const ensurePresent = (candidate: Printer | null) => {
+      if (!candidate) return
+      const normalized = normalizeStoredPrinter(candidate)
+      if (!normalized) return
+      const idx = printersToSync.findIndex(p => p.id === normalized.id)
+      if (idx === -1) {
+        printersToSync.push(normalized)
+      } else {
+        printersToSync[idx] = { ...normalized, isConnected: candidate.isConnected }
+      }
+    }
+
+    ensurePresent(lastPrinter.value)
+    ensurePresent(currentPrinter.value)
+
+    const targetCurrentId = overrideCurrentPrinterId !== undefined
+      ? overrideCurrentPrinterId
+      : (currentPrinter.value?.id ?? lastPrinter.value?.id ?? null)
+
     syncPrinterConfigToNative(
-      savedPrinters.value,
-      currentPrinter.value?.id ?? null,
+      printersToSync,
+      targetCurrentId,
       settingsStore.settings as unknown as Record<string, unknown>
     )
   }
@@ -140,6 +163,7 @@ export const usePrinterStore = defineStore('printer', () => {
     } else {
       localStorage.removeItem(LAST_PRINTER_STORAGE_KEY)
     }
+    syncToNative(currentPrinter.value?.id ?? normalized?.id ?? null)
   }
 
   function loadLastPrinter() {
@@ -202,9 +226,13 @@ export const usePrinterStore = defineStore('printer', () => {
     syncToNative()
   }
 
-  // Hydrate persisted printers immediately so cold-start share auto-reconnect has metadata ready.
+  // Hydrate persisted printers immediately so cold-start share auto-reconnect has metadata ready,
+  // and push the hydrated printer metadata to native SharedPreferences so PrintService sees it.
   loadSavedPrinters()
   loadLastPrinter()
+  if (savedPrinters.value.length > 0 || lastPrinter.value) {
+    syncToNative(currentPrinter.value?.id ?? lastPrinter.value?.id ?? null)
+  }
 
   return {
     // State
@@ -235,6 +263,7 @@ export const usePrinterStore = defineStore('printer', () => {
     updatePrintJob,
     removePrintJob,
     savePrinter,
+    syncToNative,
     loadSavedPrinters,
     loadLastPrinter,
     removeSavedPrinter

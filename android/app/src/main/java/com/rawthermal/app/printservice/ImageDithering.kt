@@ -40,67 +40,69 @@ data class ThermalImageData(
 object ImageDithering {
 
     /**
-     * Convert Bitmap to 1-bit thermal printer format using Floyd-Steinberg dithering
-     * Ported from TypeScript FileService.ts
+     * Convert Bitmap to 1-bit thermal printer format.
+     * Defaults match the web receipt path (no dithering, threshold 175) for sharp text & QR codes.
      *
      * @param bitmap Input bitmap (any color format)
+     * @param dither Enable Floyd-Steinberg dithering (better for photos/gradients)
+     * @param threshold Luminance threshold (0..255); pixels darker than this print black
      * @return ThermalImageData with 1-bit packed data
      */
-    fun bitmapToThermalFormat(bitmap: Bitmap): ThermalImageData {
+    fun bitmapToThermalFormat(
+        bitmap: Bitmap,
+        dither: Boolean = false,
+        threshold: Float = 175f
+    ): ThermalImageData {
         val width = bitmap.width
         val height = bitmap.height
+        val totalPixels = width * height
 
-        // Convert to grayscale float array for error diffusion
-        val grayscale = FloatArray(width * height)
+        // Bulk-read pixels (much faster than nested getPixel calls)
+        val pixels = IntArray(totalPixels)
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
 
-        for (y in 0 until height) {
-            for (x in 0 until width) {
-                val pixel = bitmap.getPixel(x, y)
-                val r = Color.red(pixel)
-                val g = Color.green(pixel)
-                val b = Color.blue(pixel)
-
-                // Luminance formula (same as TypeScript version)
-                grayscale[y * width + x] = 0.299f * r + 0.587f * g + 0.114f * b
-            }
+        // Convert to grayscale float array using the exact luminance formula from FileService.ts
+        val grayscale = FloatArray(totalPixels)
+        for (i in 0 until totalPixels) {
+            val pixel = pixels[i]
+            val r = Color.red(pixel)
+            val g = Color.green(pixel)
+            val b = Color.blue(pixel)
+            grayscale[i] = 0.299f * r + 0.587f * g + 0.114f * b
         }
 
-        // Floyd-Steinberg dithering
-        val threshold = 128f
+        if (dither) {
+            // Floyd-Steinberg dithering
+            for (y in 0 until height) {
+                for (x in 0 until width) {
+                    val idx = y * width + x
+                    val oldPixel = grayscale[idx]
+                    val newPixel = if (oldPixel < threshold) 0f else 255f
+                    grayscale[idx] = newPixel
 
-        for (y in 0 until height) {
-            for (x in 0 until width) {
-                val idx = y * width + x
-                val oldPixel = grayscale[idx]
-                val newPixel = if (oldPixel < threshold) 0f else 255f
-                grayscale[idx] = newPixel
+                    val error = oldPixel - newPixel
 
-                val error = oldPixel - newPixel
-
-                // Distribute error to neighbors using Floyd-Steinberg weights:
-                // [   *    7/16 ]
-                // [ 3/16  5/16  1/16 ]
-
-                // Right neighbor (7/16)
-                if (x + 1 < width) {
-                    grayscale[idx + 1] += error * 7f / 16f
-                }
-
-                // Bottom row
-                if (y + 1 < height) {
-                    val nextRowBase = (y + 1) * width
-
-                    // Bottom-left (3/16)
-                    if (x > 0) {
-                        grayscale[nextRowBase + (x - 1)] += error * 3f / 16f
+                    // Right neighbor (7/16)
+                    if (x + 1 < width) {
+                        grayscale[idx + 1] += error * 7f / 16f
                     }
 
-                    // Bottom center (5/16)
-                    grayscale[nextRowBase + x] += error * 5f / 16f
+                    // Bottom row
+                    if (y + 1 < height) {
+                        val nextRowBase = (y + 1) * width
 
-                    // Bottom-right (1/16)
-                    if (x + 1 < width) {
-                        grayscale[nextRowBase + (x + 1)] += error * 1f / 16f
+                        // Bottom-left (3/16)
+                        if (x > 0) {
+                            grayscale[nextRowBase + (x - 1)] += error * 3f / 16f
+                        }
+
+                        // Bottom center (5/16)
+                        grayscale[nextRowBase + x] += error * 5f / 16f
+
+                        // Bottom-right (1/16)
+                        if (x + 1 < width) {
+                            grayscale[nextRowBase + (x + 1)] += error * 1f / 16f
+                        }
                     }
                 }
             }
@@ -112,13 +114,13 @@ object ImageDithering {
         val output = ByteArray(widthBytes * height)
 
         for (y in 0 until height) {
+            val rowBase = y * width
+            val outRowBase = y * widthBytes
             for (x in 0 until width) {
-                val idx = y * width + x
-                val byteIdx = y * widthBytes + x / 8
-                val bitIdx = 7 - (x % 8) // MSB first
-
-                // Black pixels (grayscale < 128) should be printed (bit = 1)
-                if (grayscale[idx] < 128f) {
+                // Black pixels (grayscale < threshold) should be printed (bit = 1)
+                if (grayscale[rowBase + x] < threshold) {
+                    val byteIdx = outRowBase + (x shr 3)
+                    val bitIdx = 7 - (x and 7) // MSB first
                     output[byteIdx] = (output[byteIdx].toInt() or (1 shl bitIdx)).toByte()
                 }
             }

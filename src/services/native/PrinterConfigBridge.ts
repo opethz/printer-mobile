@@ -59,8 +59,18 @@ export async function syncPrinterConfigToNative(
   }
 
   try {
+    const normalizedPrinters: Printer[] = printers.map(p => ({
+      id: p.id,
+      name: p.name,
+      type: p.type,
+      address: p.address,
+      isConnected: Boolean(p.isConnected),
+      paperWidth: p.paperWidth === 80 ? 80 : 58,
+      transport: p.transport === 'classic' ? 'classic' : 'ble'
+    }))
+
     await PrinterConfig.syncPrinterConfig({
-      printers,
+      printers: normalizedPrinters,
       currentPrinterId,
       settings
     })

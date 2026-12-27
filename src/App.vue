@@ -1,16 +1,23 @@
 <script setup lang="ts">
 import { RouterView, RouterLink, useRoute } from 'vue-router'
-import { computed, onMounted } from 'vue'
+import { computed, onMounted, watch } from 'vue'
 import { usePrinterStore } from '@/stores/printer'
+import { useSettingsStore } from '@/stores/settings'
 import { useIncomingJobs } from '@/composables/useIncomingJobs'
 import { Capacitor } from '@capacitor/core'
 import { StatusBar, Style } from '@capacitor/status-bar'
 
 const route = useRoute()
 const printerStore = usePrinterStore()
+const settingsStore = useSettingsStore()
 
-// Lives here so a share from another app is picked up whichever screen is open.
+// Lives here so a share or PrintService pending job is picked up whichever screen is open.
 useIncomingJobs()
+
+// Keep native PrintService settings (paper width, autoCut, feed lines) in sync with UI changes.
+watch(() => settingsStore.settings, () => {
+  printerStore.syncToNative()
+}, { deep: true })
 
 onMounted(async () => {
   // Configure status bar for native platforms

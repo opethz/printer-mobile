@@ -8,6 +8,7 @@ import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import com.rawthermal.app.config.PendingPrintJob
 import com.rawthermal.app.config.PrinterConfigManager
+import com.rawthermal.app.printservice.ThermalPrintService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -117,6 +118,7 @@ class PrinterConfigPlugin : Plugin() {
     fun clearPendingPrintJobs(call: PluginCall) {
         try {
             configManager.clearPendingJobs()
+            ThermalPrintService.cancelPendingJobNotification(context)
             call.resolve()
         } catch (e: Exception) {
             call.reject("Failed to clear pending jobs: ${e.message}")
@@ -152,6 +154,9 @@ class PrinterConfigPlugin : Plugin() {
                 ?: return call.reject("Job ID is required")
 
             configManager.removePendingJob(jobId)
+            if (!configManager.hasPendingJobs()) {
+                ThermalPrintService.cancelPendingJobNotification(context)
+            }
             call.resolve()
         } catch (e: Exception) {
             call.reject("Failed to remove job: ${e.message}")

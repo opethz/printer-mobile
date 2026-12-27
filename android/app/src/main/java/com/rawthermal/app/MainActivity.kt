@@ -3,6 +3,7 @@ package com.rawthermal.app
 import android.content.Intent
 import android.os.Bundle
 import com.getcapacitor.BridgeActivity
+import com.rawthermal.app.config.PrinterConfigManager
 import com.rawthermal.app.plugin.BluetoothClassicPlugin
 import com.rawthermal.app.plugin.PrinterConfigPlugin
 import com.rawthermal.app.plugin.ShareIntentPlugin
@@ -10,6 +11,8 @@ import com.rawthermal.app.share.ShareIntentReader
 import com.rawthermal.app.share.SharedIntentHolder
 
 class MainActivity : BridgeActivity() {
+
+    private val configManager by lazy { PrinterConfigManager(this) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Must happen before super.onCreate(): BridgeActivity.load() builds the bridge from the
@@ -19,6 +22,15 @@ class MainActivity : BridgeActivity() {
         registerPlugin(ShareIntentPlugin::class.java)
 
         super.onCreate(savedInstanceState)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Nudge the WebView whenever the user returns to the app and a PrintService job is waiting.
+        // The web layer guards against duplicate processing and also pulls on appStateChange.
+        if (configManager.hasPendingJobs()) {
+            notifyWeb("pendingPrintJob")
+        }
     }
 
     /**

@@ -1,13 +1,21 @@
 package com.rawthermal.app.printservice
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.print.PrinterId
-import android.printservice.PrintDocument
 import android.printservice.PrintJob
 import android.printservice.PrintService
 import android.printservice.PrinterDiscoverySession
 import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import com.rawthermal.app.MainActivity
+import com.rawthermal.app.R
 import com.rawthermal.app.bluetooth.BluetoothPrinterManager
 import com.rawthermal.app.config.PendingPrintJob
 import com.rawthermal.app.config.PrinterConfig
@@ -31,6 +39,17 @@ class ThermalPrintService : PrintService() {
         // Paper width in dots (8 dots/mm for 203 DPI printers)
         private const val PAPER_WIDTH_58MM = 384  // 48mm printable * 8 dots/mm
         private const val PAPER_WIDTH_80MM = 576  // 72mm printable * 8 dots/mm
+
+        const val NOTIFICATION_CHANNEL_ID = "pending_print_jobs"
+        const val NOTIFICATION_ID_PENDING_JOB = 2001
+
+        fun cancelPendingJobNotification(context: Context) {
+            try {
+                NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID_PENDING_JOB)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to cancel pending job notification: ${e.message}")
+            }
+        }
     }
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
@@ -58,23 +77,35 @@ class ThermalPrintService : PrintService() {
 
         scope.launch {
             val currentPrinter = configManager.getCurrentPrinter()
+            val isClassicPrinter = currentPrinter != null &&
+                currentPrinter.transport.equals("classic", ignoreCase = true)
 
-            if (currentPrinter != null) {
-                // Printer is configured - print directly
+            if (isClassicPrinter && currentPrinter != null) {
+                // Classic SPP printer is configured - print directly via coordinated shared RFCOMM socket
                 processPrintJob(printJob, currentPrinter)
             } else {
-                // No printer configured - save job and open app
-                savePendingJob(printJob)
-                openAppForPrinterSetup()
+                // Either no printer is configured OR the configured printer uses BLE (which this
+                // Classic-only native manager cannot drive). Queue for WebView printing instead.
+                val reason = if (currentPrinter == null) {
+                    "No printer configured"
+                } else {
+                    "BLE printer '${currentPrinter.name}' requires WebView transport"
+                }
+                Log.d(TAG, "Routing job ${printJob.id} to pending queue: $reason")
+                val saved = savePendingJob(printJob)
+                if (saved) {
+                    openAppForPrinterSetup(printJob.info.label)
+                }
             }
         }
     }
 
     /**
-     * Save print job to pending queue and block it
+     * Save print job to pending queue and block it.
+     * Returns true if the document was persisted and queued successfully.
      */
-    private suspend fun savePendingJob(printJob: PrintJob) {
-        try {
+    private suspend fun savePendingJob(printJob: PrintJob): Boolean {
+        return try {
             // Get PrintJob info on main thread
             val jobId = printJob.id.toString()
             val jobTitle = printJob.info.label ?: "Print Job"
@@ -84,7 +115,7 @@ class ThermalPrintService : PrintService() {
             if (fd == null) {
                 Log.e(TAG, "No document data to save")
                 printJob.fail("No document data")
-                return
+                return false
             }
 
             // Do file IO on IO dispatcher
@@ -112,27 +143,83 @@ class ThermalPrintService : PrintService() {
 
             // Block the job (keeps it in queue without failing) - must be on main thread
             printJob.block("Waiting for printer setup")
-
+            true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to save pending job: ${e.message}", e)
-            printJob.fail("Failed to queue job: ${e.message}")
+            printJob.fail("Failed to queue job: ${e.message ?: "Unknown error"}")
+            false
         }
     }
 
     /**
-     * Open the app for printer setup
+     * Ensure notification channel exists and post a high-priority notification so Android 10+
+     * / HyperOS Background Activity Launch restrictions never leave a queued receipt silent.
      */
-    private fun openAppForPrinterSetup() {
+    private fun showPendingJobNotification(jobTitle: String?, pendingIntent: PendingIntent) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    NOTIFICATION_CHANNEL_ID,
+                    "Antrean Cetak Thermal",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Notifikasi saat struk menunggu dicetak oleh Raw Thermal"
+                    enableVibration(true)
+                }
+                val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                manager?.createNotificationChannel(channel)
+            }
+
+            val contentText = "Struk siap dicetak — Ketuk untuk mencetak"
+            val builder = NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_print_service)
+                .setContentTitle("Raw Thermal")
+                .setContentText(contentText)
+                .setStyle(
+                    NotificationCompat.BigTextStyle().bigText(
+                        if (!jobTitle.isNullOrBlank()) "$contentText\n$jobTitle" else contentText
+                    )
+                )
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_STATUS)
+                .setAutoCancel(true)
+                .setContentIntent(pendingIntent)
+
+            NotificationManagerCompat.from(this).notify(NOTIFICATION_ID_PENDING_JOB, builder.build())
+            Log.d(TAG, "Posted high-priority pending print job notification")
+        } catch (e: SecurityException) {
+            Log.w(TAG, "POST_NOTIFICATIONS permission missing; cannot show notification: ${e.message}")
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to post pending job notification: ${e.message}", e)
+        }
+    }
+
+    /**
+     * Open the app for printer setup / pending job printing, guarded against BAL restrictions.
+     */
+    private fun openAppForPrinterSetup(jobTitle: String? = null) {
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra("action", "SETUP_PRINTER_FOR_PRINT")
         }
-        startActivity(intent)
-        Log.d(TAG, "Opened app for printer setup")
+
+        val pendingIntentFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val pendingIntent = PendingIntent.getActivity(this, 0, intent, pendingIntentFlags)
+
+        // Always show a high-priority tappable notification so users on Android 10+/HyperOS
+        // can launch printing even when background activity launch is blocked silently.
+        showPendingJobNotification(jobTitle, pendingIntent)
+
+        try {
+            startActivity(intent)
+            Log.d(TAG, "Opened app for printer setup")
+        } catch (e: Exception) {
+            Log.w(TAG, "Background activity launch blocked/failed; user can tap notification: ${e.message}")
+        }
     }
 
     /**
-     * Process a queued print job with a specific printer
+     * Process a queued print job with a configured Classic Bluetooth printer.
      */
     private suspend fun processPrintJob(printJob: PrintJob, printerConfig: PrinterConfig) {
         // Get PrintJob info on main thread
@@ -145,88 +232,111 @@ class ThermalPrintService : PrintService() {
         try {
             val settings = configManager.getAppSettings()
 
-            // Calculate paper width in dots
-            val paperWidth = if (settings.defaultPaperWidth == 58) {
-                PAPER_WIDTH_58MM
-            } else {
-                PAPER_WIDTH_80MM
+            // Respect the selected thermal media size in Android Print Spooler when present,
+            // otherwise fall back to saved settings / printer width.
+            val selectedMediaId = printJob.info.attributes?.mediaSize?.id
+            val paperWidthMm = when (selectedMediaId) {
+                "THERMAL_58MM" -> 58
+                "THERMAL_80MM" -> 80
+                else -> if (settings.defaultPaperWidth == 80 || printerConfig.paperWidth == 80) {
+                    settings.defaultPaperWidth
+                } else {
+                    58
+                }
             }
+            val paperWidth = if (paperWidthMm == 80) PAPER_WIDTH_80MM else PAPER_WIDTH_58MM
 
-            Log.d(TAG, "Using printer: ${printerConfig.name}, paper width: ${settings.defaultPaperWidth}mm ($paperWidth dots)")
+            Log.d(TAG, "Using printer: ${printerConfig.name} (${printerConfig.address}), paper width: ${paperWidthMm}mm ($paperWidth dots)")
 
             // Get document data on main thread
             val document = printJob.document
             val fd = document.data
-                ?: throw Exception("No document data")
+                ?: throw Exception("No document data available")
 
-            // Do all IO operations on IO dispatcher
+            // Do all IO operations on IO dispatcher, always closing descriptors and cleaning up temp file.
             withContext(Dispatchers.IO) {
-                // Check Bluetooth
-                if (!bluetoothManager.isBluetoothEnabled()) {
-                    throw Exception("Bluetooth is disabled")
-                }
-
-                // Connect to printer
-                Log.d(TAG, "Connecting to printer: ${printerConfig.address}")
-                bluetoothManager.connect(printerConfig.address).getOrThrow()
-
+                val tempFile = File(cacheDir, "active_print_${jobId}.pdf")
                 try {
-                    // Process the PDF
+                    // Copy the non-seekable Print Spooler pipe FD to a seekable temp file in cacheDir
+                    // before passing it to PdfRenderer.
                     fd.use { pfd ->
-                        val pdfRenderer = ThermalPdfRenderer(pfd)
+                        if (!bluetoothManager.isBluetoothEnabled()) {
+                            throw Exception("Bluetooth is disabled. Turn on Bluetooth and try again.")
+                        }
 
-                        Log.d(TAG, "PDF has ${pdfRenderer.pageCount} pages")
+                        ParcelFileDescriptor.AutoCloseInputStream(pfd).use { inputStream ->
+                            FileOutputStream(tempFile).use { outputStream ->
+                                inputStream.copyTo(outputStream)
+                            }
+                        }
+                    }
 
-                        pdfRenderer.use {
-                            for (pageIndex in 0 until pdfRenderer.pageCount) {
-                                Log.d(TAG, "Processing page ${pageIndex + 1}/${pdfRenderer.pageCount}")
+                    // Render PDF to ESC/POS chunks first or inside connection lock.
+                    // Keeping rendering before taking the socket lock reduces RFCOMM hold time.
+                    val encodedPages = mutableListOf<ByteArray>()
+                    ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_ONLY).use { seekableFd ->
+                        ThermalPdfRenderer(seekableFd).use { pdfRenderer ->
+                            val count = pdfRenderer.pageCount
+                            Log.d(TAG, "PDF has $count pages")
+                            if (count <= 0) {
+                                throw Exception("PDF document has no printable pages")
+                            }
 
-                                // Render page to thermal format
+                            for (pageIndex in 0 until count) {
+                                Log.d(TAG, "Rendering page ${pageIndex + 1}/$count")
                                 val thermalData = pdfRenderer.renderPageToThermal(pageIndex, paperWidth)
-
-                                // Encode to ESC/POS
                                 val encoder = EscPosEncoder()
                                     .initialize()
                                     .image(thermalData.data, thermalData.width, thermalData.height)
                                     .feed(settings.feedLinesAfterPrint)
 
-                                // Add cut between pages (except last)
-                                if (settings.autoCut && pageIndex < pdfRenderer.pageCount - 1) {
+                                if (settings.autoCut && pageIndex < count - 1) {
                                     encoder.cut()
                                 }
-
-                                // Send to printer
-                                bluetoothManager.write(encoder.encode()).getOrThrow()
-
-                                // Small delay between pages
-                                if (pageIndex < pdfRenderer.pageCount - 1) {
-                                    delay(500)
-                                }
-                            }
-
-                            // Final cut if enabled
-                            if (settings.autoCut) {
-                                val finalEncoder = EscPosEncoder()
-                                    .feed(2)
-                                    .cut()
-                                bluetoothManager.write(finalEncoder.encode()).getOrThrow()
+                                encodedPages.add(encoder.encode())
                             }
                         }
                     }
+
+                    val finalCutBytes = if (settings.autoCut) {
+                        EscPosEncoder().feed(2).cut().encode()
+                    } else {
+                        null
+                    }
+
+                    // Send over coordinated shared RFCOMM socket (reuses UI socket if already open)
+                    bluetoothManager.withPrintConnection(printerConfig.address) { write ->
+                        for ((index, pageBytes) in encodedPages.withIndex()) {
+                            Log.d(TAG, "Sending page ${index + 1}/${encodedPages.size} (${pageBytes.size} bytes)")
+                            write(pageBytes).getOrThrow()
+
+                            if (index < encodedPages.size - 1) {
+                                delay(500)
+                            }
+                        }
+
+                        if (finalCutBytes != null) {
+                            write(finalCutBytes).getOrThrow()
+                        }
+                    }.getOrThrow()
                 } finally {
-                    // Always disconnect
-                    bluetoothManager.disconnect()
+                    if (tempFile.exists() && !tempFile.delete()) {
+                        Log.w(TAG, "Failed to delete temp print file: ${tempFile.absolutePath}")
+                    }
                 }
             }
 
-            Log.d(TAG, "Print job completed successfully")
-            // Complete must be on main thread
-            printJob.complete()
+            Log.d(TAG, "Print job $jobId completed successfully")
+            withContext(Dispatchers.Main) {
+                printJob.complete()
+            }
 
         } catch (e: Exception) {
-            Log.e(TAG, "Print job failed: ${e.message}", e)
-            // Fail must be on main thread
-            printJob.fail(e.message ?: "Print failed")
+            val reason = e.message?.takeIf { it.isNotBlank() } ?: "Thermal print failed"
+            Log.e(TAG, "Print job $jobId failed: $reason", e)
+            withContext(Dispatchers.Main) {
+                printJob.fail(reason)
+            }
         }
     }
 
@@ -241,7 +351,9 @@ class ThermalPrintService : PrintService() {
     override fun onDestroy() {
         Log.d(TAG, "ThermalPrintService destroyed")
         scope.cancel()
-        bluetoothManager.disconnect()
+        // Do NOT tear down BluetoothPrinterManager's shared socket here: it may belong to the
+        // foreground BluetoothClassicPlugin UI session. Temporary print connections are always
+        // closed inside withPrintConnection()'s finally block.
         super.onDestroy()
     }
 }

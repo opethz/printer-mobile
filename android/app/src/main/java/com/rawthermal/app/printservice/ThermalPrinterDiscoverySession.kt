@@ -74,17 +74,38 @@ class ThermalPrinterDiscoverySession(
     }
 
     /**
-     * Create the virtual "Raw Thermal" printer that's always visible
+     * Create the virtual "Raw Thermal" printer reflecting the active saved printer metadata.
      */
     private fun createVirtualPrinter(): PrinterInfo? {
         return try {
             val printerId = service.generatePrinterId("raw_thermal_virtual")
             val settings = configManager.getAppSettings()
-            val paperWidth = settings.defaultPaperWidth
+            val currentPrinter = configManager.getCurrentPrinter()
+            val paperWidth = if (settings.defaultPaperWidth == 80 || currentPrinter?.paperWidth == 80) {
+                settings.defaultPaperWidth
+            } else {
+                58
+            }
 
-            PrinterInfo.Builder(printerId, "Raw Thermal", PrinterInfo.STATUS_IDLE)
+            val displayName = if (currentPrinter != null) {
+                "Raw Thermal (${currentPrinter.name})"
+            } else {
+                "Raw Thermal"
+            }
+            val description = if (currentPrinter != null) {
+                val transportLabel = if (currentPrinter.transport.equals("classic", ignoreCase = true)) {
+                    "Classic"
+                } else {
+                    "BLE"
+                }
+                "Thermal printer via Bluetooth $transportLabel (${paperWidth}mm)"
+            } else {
+                "Thermal printer via Bluetooth (belum ada printer dipilih)"
+            }
+
+            PrinterInfo.Builder(printerId, displayName, PrinterInfo.STATUS_IDLE)
                 .setCapabilities(buildPrinterCapabilities(printerId, paperWidth))
-                .setDescription("Thermal printer via Bluetooth")
+                .setDescription(description)
                 .build()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to create virtual printer: ${e.message}")

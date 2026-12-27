@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 data class PrinterConfig(
     val id: String,
@@ -11,6 +12,7 @@ data class PrinterConfig(
     val type: String,
     val address: String,
     val paperWidth: Int,
+    val transport: String = "ble",
     val serviceUUID: String? = null,
     val characteristicUUID: String? = null
 )
@@ -42,6 +44,11 @@ class PrinterConfigManager(context: Context) {
         const val KEY_PENDING_JOBS = "pendingPrintJobs"
     }
 
+    private fun optNullableString(obj: JSONObject, key: String): String? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        return obj.optString(key).takeIf { it.isNotBlank() && it != "null" }
+    }
+
     fun getSavedPrinters(): List<PrinterConfig> {
         val printersJson = prefs.getString(KEY_SAVED_PRINTERS, "[]") ?: "[]"
         return try {
@@ -50,12 +57,13 @@ class PrinterConfigManager(context: Context) {
                 val obj = jsonArray.getJSONObject(i)
                 PrinterConfig(
                     id = obj.getString("id"),
-                    name = obj.getString("name"),
+                    name = obj.optString("name", "Unknown Printer"),
                     type = obj.optString("type", "bluetooth"),
                     address = obj.getString("address"),
-                    paperWidth = obj.optInt("paperWidth", 58),
-                    serviceUUID = obj.optString("serviceUUID", null),
-                    characteristicUUID = obj.optString("characteristicUUID", null)
+                    paperWidth = if (obj.optInt("paperWidth", 58) == 80) 80 else 58,
+                    transport = optNullableString(obj, "transport") ?: "ble",
+                    serviceUUID = optNullableString(obj, "serviceUUID"),
+                    characteristicUUID = optNullableString(obj, "characteristicUUID")
                 )
             }
         } catch (e: Exception) {
@@ -142,6 +150,7 @@ class PrinterConfigManager(context: Context) {
                 put("type", config.type)
                 put("address", config.address)
                 put("paperWidth", config.paperWidth)
+                put("transport", config.transport)
                 config.serviceUUID?.let { put("serviceUUID", it) }
                 config.characteristicUUID?.let { put("characteristicUUID", it) }
             }
@@ -180,12 +189,27 @@ class PrinterConfigManager(context: Context) {
 
     fun removePendingJob(jobId: String) {
         val jobs = getPendingJobs().toMutableList()
+        val removed = jobs.filter { it.id == jobId }
         jobs.removeAll { it.id == jobId }
         savePendingJobsList(jobs)
+        removed.forEach { deleteCachedFile(it.documentPath) }
     }
 
     fun clearPendingJobs() {
+        val existing = getPendingJobs()
         prefs.edit().remove(KEY_PENDING_JOBS).apply()
+        existing.forEach { deleteCachedFile(it.documentPath) }
+    }
+
+    private fun deleteCachedFile(path: String) {
+        try {
+            val file = File(path)
+            if (file.exists()) {
+                file.delete()
+            }
+        } catch (_: Exception) {
+            // Best-effort cache cleanup
+        }
     }
 
     fun hasPendingJobs(): Boolean {

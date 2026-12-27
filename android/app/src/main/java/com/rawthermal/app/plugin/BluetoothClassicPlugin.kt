@@ -114,7 +114,7 @@ class BluetoothClassicPlugin : Plugin() {
         }
 
         scope.launch {
-            printerManager.connect(address).fold(
+            printerManager.connectFromUi(address).fold(
                 onSuccess = { call.resolve() },
                 onFailure = { error -> call.reject(error.message ?: "Failed to connect") }
             )
@@ -146,13 +146,18 @@ class BluetoothClassicPlugin : Plugin() {
 
     @PluginMethod
     fun disconnect(call: PluginCall) {
-        printerManager.disconnect()
-        call.resolve()
+        scope.launch {
+            printerManager.disconnectFromUi()
+            call.resolve()
+        }
     }
 
     override fun handleOnDestroy() {
-        printerManager.disconnect()
+        val cleanupManager = printerManager
         scope.cancel()
+        CoroutineScope(Dispatchers.IO).launch {
+            cleanupManager.disconnectFromUi()
+        }
         super.handleOnDestroy()
     }
 }
