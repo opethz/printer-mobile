@@ -1,11 +1,20 @@
 package com.rawthermal.app.plugin
 
+import android.util.Base64
+import android.util.Log
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import com.rawthermal.app.share.SharedIntentHolder
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 /**
  * Hands the web layer whatever another app shared with us.
@@ -19,12 +28,11 @@ import com.rawthermal.app.share.SharedIntentHolder
  * before the webview has run any JavaScript, so a pushed event would be dispatched into a page
  * that has no listener yet; MainActivity still pings the webview, but the pull is what makes
  * cold start reliable.
- *
- * NOTE: this file has not been compiled. The machine this was written on has only JDK 8/12,
- * while Capacitor 8 requires JDK 17+, and compileSdk 35 is not installed.
  */
 @CapacitorPlugin(name = "ShareIntent")
 class ShareIntentPlugin : Plugin() {
+
+    private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
 
     @PluginMethod
     fun hasSharedPayload(call: PluginCall) {
@@ -39,13 +47,44 @@ class ShareIntentPlugin : Plugin() {
     fun getSharedPayload(call: PluginCall) {
         val payload = SharedIntentHolder.consume()
 
-        val result = JSObject()
         if (payload == null) {
             // An empty object means "nothing waiting"; the TS bridge turns that into null.
-            call.resolve(result)
+            call.resolve(JSObject())
             return
         }
 
+        val cachePath = payload.cacheFilePath
+        if (cachePath != null) {
+            scope.launch {
+                val base64 = withContext(Dispatchers.IO) {
+                    try {
+                        val file = File(cachePath)
+                        if (file.exists()) {
+                            Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
+                        } else {
+                            Log.w("ShareIntentPlugin", "Cached share file missing: $cachePath")
+                            null
+                        }
+                    } catch (e: Exception) {
+                        Log.e("ShareIntentPlugin", "Failed to read cached share file: ${e.message}", e)
+                        null
+                    } finally {
+                        SharedIntentHolder.discardFile(cachePath)
+                    }
+                }
+
+                val result = JSObject()
+                if (base64 != null) {
+                    payload.name?.let { result.put("name", it) }
+                    payload.mimeType?.let { result.put("mimeType", it) }
+                    result.put("base64", base64)
+                }
+                call.resolve(result)
+            }
+            return
+        }
+
+        val result = JSObject()
         // Only set the keys that actually carry a value. JSONObject.put(key, null) would drop
         // the key anyway, and being explicit keeps the TS side's null checks honest.
         payload.text?.let { result.put("text", it) }
@@ -54,5 +93,10 @@ class ShareIntentPlugin : Plugin() {
         payload.base64?.let { result.put("base64", it) }
 
         call.resolve(result)
+    }
+
+    override fun handleOnDestroy() {
+        scope.cancel()
+        super.handleOnDestroy()
     }
 }

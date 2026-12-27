@@ -38,10 +38,18 @@ export const useIncomingStore = defineStore('incoming', () => {
     return current
   }
 
+  function clearJob() {
+    job.value = null
+  }
+
+  function clearProblem() {
+    problem.value = null
+  }
+
   function clear() {
     job.value = null
     problem.value = null
   }
 
-  return { job, problem, set, setProblem, consume, clear }
+  return { job, problem, set, setProblem, consume, clearJob, clearProblem, clear }
 })

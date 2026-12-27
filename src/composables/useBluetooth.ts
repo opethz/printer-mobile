@@ -19,6 +19,16 @@ const isWeb = !isNative
 // Web Bluetooth support detection
 const hasWebBluetooth = typeof navigator !== 'undefined' && 'bluetooth' in navigator
 
+const AUTO_RECONNECT_TIMEOUT_MS = 5500
+
+// Module-level single-flight state so concurrent callers across views never open duplicate
+// BLE or Classic RFCOMM connections. WeakSet avoids retaining cleared job Blobs in memory.
+let autoReconnectPromise: Promise<boolean> | null = null
+const attemptedAutoReconnectKeys = new WeakSet<object>()
+const isAutoReconnecting = ref(false)
+const autoReconnectTargetName = ref<string | null>(null)
+const autoReconnectError = ref<string | null>(null)
+
 export function useBluetoothService() {
   const printerStore = usePrinterStore()
   const bluetoothService = getBleTransport()
@@ -139,13 +149,17 @@ export function useBluetoothService() {
         address: deviceId,
         isConnected: true,
         paperWidth: 58,
-        transport: 'ble'
+        transport: 'ble',
+        lastConnected: new Date()
       }
 
       setActiveTransport(bluetoothService)
       printerStore.setCurrentPrinter(printer)
       printerStore.setConnectionState('connected')
       printerStore.savePrinter(printer)
+      printerStore.setLastPrinter(printer)
+      autoReconnectError.value = null
+      autoReconnectTargetName.value = null
 
       // Stop scanning if still running
       if (printerStore.isScanning) {
@@ -180,13 +194,17 @@ export function useBluetoothService() {
         address,
         isConnected: true,
         paperWidth: 58,
-        transport: 'classic'
+        transport: 'classic',
+        lastConnected: new Date()
       }
 
       setActiveTransport(transport)
       printerStore.setCurrentPrinter(printer)
       printerStore.setConnectionState('connected')
       printerStore.savePrinter(printer)
+      printerStore.setLastPrinter(printer)
+      autoReconnectError.value = null
+      autoReconnectTargetName.value = null
     } catch (error) {
       printerStore.setConnectionState('error')
       printerStore.setError(error instanceof Error ? error.message : 'Connection failed')
@@ -202,6 +220,126 @@ export function useBluetoothService() {
     return connect(printer.address, printer.name)
   }
 
+  /**
+   * Single-flight auto-reconnect to the last successfully connected printer.
+   *
+   * Bounded by a short timeout so an offline/out-of-range printer degrades gracefully instead
+   * of blocking the user from seeing their receipt preview or connecting manually.
+   *
+   * When `attemptKey` is supplied, the same key will only trigger one automatic attempt even
+   * if the first attempt failed quickly before the destination view mounted.
+   */
+  async function autoReconnectLastPrinter(
+    timeoutMs = AUTO_RECONNECT_TIMEOUT_MS,
+    attemptKey?: object
+  ): Promise<boolean> {
+    if (printerStore.isConnected) return true
+    if (autoReconnectPromise) return autoReconnectPromise
+    if (attemptKey && attemptedAutoReconnectKeys.has(attemptKey)) return false
+    if (printerStore.isConnecting) return false
+
+    if (attemptKey) {
+      attemptedAutoReconnectKeys.add(attemptKey)
+    }
+
+    printerStore.loadSavedPrinters()
+    printerStore.loadLastPrinter()
+
+    const target = printerStore.lastPrinter
+    if (!target) {
+      autoReconnectError.value = null
+      autoReconnectTargetName.value = null
+      return false
+    }
+
+    const kind: TransportKind = target.transport === 'classic' ? 'classic' : 'ble'
+    if (kind === 'classic' && !isClassicSupported()) return false
+    if (kind === 'ble' && !platformSupported.value) return false
+
+    autoReconnectPromise = (async (): Promise<boolean> => {
+      let timeoutId: ReturnType<typeof setTimeout> | null = null
+      let timedOut = false
+      const transport = kind === 'classic' ? getClassicTransport() : bluetoothService
+
+      isAutoReconnecting.value = true
+      autoReconnectTargetName.value = target.name || target.address
+      autoReconnectError.value = null
+      printerStore.setConnectionState('connecting')
+      printerStore.setError(null)
+
+      try {
+        const connectTask = (async () => {
+          if (kind === 'classic') {
+            const enabled = await getClassicTransport().isAvailable()
+            if (!enabled) {
+              throw new Error('Bluetooth tidak aktif')
+            }
+            await transport.connect(target.address)
+          } else {
+            await initialize()
+            const enabled = await bluetoothService.isAvailable()
+            if (!enabled) {
+              throw new Error('Bluetooth tidak aktif')
+            }
+            await bluetoothService.connect(target.address)
+          }
+        })()
+
+        // If the underlying connect resolves after timeout fired, close the orphaned socket
+        // rather than leaving it connected while the UI reports disconnected.
+        connectTask.then(() => {
+          if (timedOut) {
+            void transport.disconnect().catch(() => {})
+          }
+        }).catch(() => {})
+
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => {
+            timedOut = true
+            reject(new Error(`Timeout setelah ${Math.round(timeoutMs / 1000)} detik`))
+          }, timeoutMs)
+        })
+
+        await Promise.race([connectTask, timeoutPromise])
+
+        if (timedOut) {
+          return false
+        }
+
+        const connectedPrinter: Printer = {
+          ...target,
+          isConnected: true,
+          transport: kind,
+          lastConnected: new Date()
+        }
+
+        setActiveTransport(transport)
+        printerStore.setCurrentPrinter(connectedPrinter)
+        printerStore.setConnectionState('connected')
+        printerStore.savePrinter(connectedPrinter)
+        printerStore.setLastPrinter(connectedPrinter)
+        autoReconnectError.value = null
+        return true
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Gagal menghubungkan ke printer'
+        autoReconnectError.value = message
+        console.warn('[useBluetooth] Auto-reconnect failed:', message)
+        if (!printerStore.isConnected) {
+          printerStore.setConnectionState('disconnected')
+        }
+        return false
+      } finally {
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId)
+        }
+        isAutoReconnecting.value = false
+        autoReconnectPromise = null
+      }
+    })()
+
+    return autoReconnectPromise
+  }
+
   async function disconnect() {
     const transport = resolveTransport()
 
@@ -211,6 +349,7 @@ export function useBluetoothService() {
       setActiveTransport(null)
       printerStore.setCurrentPrinter(null)
       printerStore.setConnectionState('disconnected')
+      autoReconnectError.value = null
     }
   }
 
@@ -252,6 +391,10 @@ export function useBluetoothService() {
     connect,
     connectClassic,
     connectSaved,
+    autoReconnectLastPrinter,
+    isAutoReconnecting,
+    autoReconnectTargetName,
+    autoReconnectError,
     disconnect,
     write,
     platformInfo

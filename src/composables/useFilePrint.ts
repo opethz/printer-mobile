@@ -1,10 +1,12 @@
-import { ref, computed, onUnmounted } from 'vue'
+import { ref, shallowRef, computed } from 'vue'
 import { usePrinterStore } from '@/stores/printer'
 import { useSettingsStore } from '@/stores/settings'
+import { useIncomingStore } from '@/stores/incoming'
 import { useBluetoothService } from '@/composables/useBluetooth'
 import { usePaperColumns } from '@/composables/usePaper'
 import { usePrintService } from '@/composables/usePrint'
 import { createEncoder } from '@/services/escpos/EscPosEncoder'
+import type { IncomingJob } from '@/services/share/incoming'
 import {
   pickFile,
   loadImageFromBlob,
@@ -29,23 +31,27 @@ export interface PageItem {
   height: number
 }
 
+// Persistent session state shared across route transitions so leaving FilePrintView to
+// connect a printer never drops the loaded document, thumbnails, or PDF handle.
+const selectedFile = shallowRef<SelectedFile | null>(null)
+const pages = ref<PageItem[]>([])
+const textContent = ref('')
+const unmappedCharacters = ref<string[]>([])
+const isLoading = ref(false)
+const loadingMessage = ref('')
+const isPrinting = ref(false)
+const printProgress = ref({ current: 0, total: 0 })
+const error = ref<string | null>(null)
+const activeIncomingJob = shallowRef<IncomingJob | null>(null)
+const autoPrintCompletedJob = shallowRef<IncomingJob | null>(null)
+
 export function useFilePrint() {
   const printerStore = usePrinterStore()
   const settingsStore = useSettingsStore()
+  const incomingStore = useIncomingStore()
   const { write } = useBluetoothService()
   const { printTextDocument } = usePrintService()
   const columns = usePaperColumns()
-
-  // State
-  const selectedFile = ref<SelectedFile | null>(null)
-  const pages = ref<PageItem[]>([])
-  const textContent = ref('')
-  const unmappedCharacters = ref<string[]>([])
-  const isLoading = ref(false)
-  const loadingMessage = ref('')
-  const isPrinting = ref(false)
-  const printProgress = ref({ current: 0, total: 0 })
-  const error = ref<string | null>(null)
 
   // Computed
   const isTextFile = computed(() => selectedFile.value?.type === 'text')
@@ -77,6 +83,10 @@ export function useFilePrint() {
       const file = await pickFile()
       if (!file) return
 
+      // Picking a new file explicitly replaces any active incoming job.
+      incomingStore.clearJob()
+      activeIncomingJob.value = null
+      autoPrintCompletedJob.value = null
       await loadFile(file)
     } catch (err) {
       error.value = err instanceof Error ? err.message : 'Failed to select file'
@@ -292,7 +302,7 @@ export function useFilePrint() {
   }
 
   /**
-   * Clear current file
+   * Clear current file explicitly (or when an autoPrint job completed successfully).
    */
   async function clearFile() {
     selectedFile.value = null
@@ -300,13 +310,18 @@ export function useFilePrint() {
     textContent.value = ''
     unmappedCharacters.value = []
     error.value = null
+    activeIncomingJob.value = null
+    autoPrintCompletedJob.value = null
     await destroyDocument()
   }
 
-  // Cleanup on unmount
-  onUnmounted(() => {
-    destroyDocument()
-  })
+  function setActiveIncomingJob(job: IncomingJob | null) {
+    activeIncomingJob.value = job
+  }
+
+  function markAutoPrintCompleted(job: IncomingJob | null) {
+    autoPrintCompletedJob.value = job
+  }
 
   return {
     // State
@@ -319,6 +334,8 @@ export function useFilePrint() {
     isPrinting,
     printProgress,
     error,
+    activeIncomingJob,
+    autoPrintCompletedJob,
 
     // Computed
     isTextFile,
@@ -336,6 +353,8 @@ export function useFilePrint() {
     selectAllPages,
     deselectAllPages,
     printSelected,
-    clearFile
+    clearFile,
+    setActiveIncomingJob,
+    markAutoPrintCompleted
   }
 }

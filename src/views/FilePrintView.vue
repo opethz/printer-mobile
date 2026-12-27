@@ -3,12 +3,19 @@ import { computed, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { usePrinterStore } from '@/stores/printer'
 import { useIncomingStore } from '@/stores/incoming'
+import { useBluetoothService } from '@/composables/useBluetooth'
 import { useFilePrint } from '@/composables/useFilePrint'
 import { removePendingPrintJobNative } from '@/services/native/PrinterConfigBridge'
 
 const router = useRouter()
 const printerStore = usePrinterStore()
 const incoming = useIncomingStore()
+const {
+  autoReconnectLastPrinter,
+  isAutoReconnecting,
+  autoReconnectTargetName,
+  autoReconnectError
+} = useBluetoothService()
 
 const {
   pages,
@@ -19,6 +26,8 @@ const {
   isPrinting,
   printProgress,
   error,
+  activeIncomingJob,
+  autoPrintCompletedJob,
   isTextFile,
   columns,
   selectedCount,
@@ -31,7 +40,9 @@ const {
   selectAllPages,
   deselectAllPages,
   printSelected,
-  clearFile
+  clearFile,
+  setActiveIncomingJob,
+  markAutoPrintCompleted
 } = useFilePrint()
 
 const allSelected = computed(() =>
@@ -39,39 +50,71 @@ const allSelected = computed(() =>
 )
 
 /**
- * Load a document that arrived from outside the app, and print it when it came from the
- * Android print queue — the user already asked for that one, so a second tap would be noise.
+ * Load a document that arrived from outside the app without clearing it from session state.
  *
- * A queued job is only removed once the print actually succeeded. Clearing it on failure would
- * throw away the user's document, which is exactly the bug this replaced.
+ * The document stays persisted across navigations (e.g. going to PrinterView to connect) and
+ * is only cleared when:
+ * 1) the user explicitly taps Clear,
+ * 2) a newer file replaces it, or
+ * 3) an autoPrint job finishes printing with success.
  */
 async function applyIncoming() {
-  const job = incoming.consume()
+  const job = incoming.job
   if (!job) return
 
-  await loadFile(job.file)
-
-  if (!job.autoPrint) return
+  let reconnectTask: Promise<boolean> | null = null
 
   if (!printerStore.isConnected) {
-    // Nothing to print to yet. The document stays on screen so the user can connect a printer
-    // and press Print — far better than dropping it.
+    reconnectTask = autoReconnectLastPrinter(undefined, job)
+  }
+
+  // Only load when this incoming job has not been loaded yet, so returning from PrinterView
+  // preserves the already-rendered preview and thumbnails immediately.
+  if (activeIncomingJob.value !== job) {
+    setActiveIncomingJob(job)
+    markAutoPrintCompleted(null)
+    await loadFile(job.file)
+  }
+
+  if (reconnectTask) {
+    await reconnectTask
+  }
+
+  if (!job.autoPrint || autoPrintCompletedJob.value === job) return
+
+  if (!printerStore.isConnected || !canPrint.value) {
+    // Nothing to print to yet (or reconnect failed). Keep the document on screen so the user
+    // can connect manually and come back to print it.
     return
   }
 
   const printed = await printSelected()
-  if (printed && job.jobId) {
-    await removePendingPrintJobNative(job.jobId)
+  if (printed) {
+    markAutoPrintCompleted(job)
+    if (job.jobId) {
+      await removePendingPrintJobNative(job.jobId)
+    }
+    incoming.clearJob()
+    await clearFile()
   }
 }
 
+async function retryAutoReconnect() {
+  await autoReconnectLastPrinter()
+}
+
+async function handleClearFile() {
+  incoming.clearJob()
+  await clearFile()
+}
+
 function dismissProblem() {
-  incoming.clear()
+  incoming.clearProblem()
 }
 
 function goBack() {
-  clearFile()
-  incoming.clear()
+  // Never clear the active file when navigating away; the user may be switching screens to
+  // connect a printer and come right back.
   router.back()
 }
 
@@ -83,7 +126,9 @@ function handleToggleAll() {
   }
 }
 
-onMounted(applyIncoming)
+onMounted(() => {
+  void applyIncoming()
+})
 
 // The share listener lives in App.vue, so a share can land while this screen is already open.
 watch(() => incoming.job, () => {
@@ -105,20 +150,49 @@ watch(() => incoming.job, () => {
 
     <!-- Content -->
     <div class="flex-1 overflow-auto p-4 space-y-4">
+      <!-- Auto-Reconnect Status -->
+      <div v-if="isAutoReconnecting" class="card bg-blue-50 border-blue-200">
+        <div class="flex items-center gap-3 text-blue-700">
+          <div class="w-5 h-5 border-2 border-blue-300 border-t-blue-600 rounded-full animate-spin flex-shrink-0"></div>
+          <div>
+            <p class="font-medium">Menghubungkan ke {{ autoReconnectTargetName || 'printer terakhir' }}...</p>
+            <p class="text-sm">Preview dokumen tetap siap sementara koneksi berlangsung.</p>
+          </div>
+        </div>
+      </div>
+
       <!-- Printer Warning -->
-      <div v-if="!printerStore.isConnected" class="card bg-amber-50 border-amber-200">
+      <div v-else-if="!printerStore.isConnected" class="card bg-amber-50 border-amber-200">
         <div class="flex items-center gap-3 text-amber-700">
-          <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/>
           </svg>
           <div>
-            <p class="font-medium">No Printer Connected</p>
-            <p class="text-sm">Connect to a printer first to print files.</p>
+            <p class="font-medium">
+              {{ autoReconnectError ? `Gagal menghubungkan ke ${autoReconnectTargetName || 'printer'}` : 'No Printer Connected' }}
+            </p>
+            <p class="text-sm">
+              <template v-if="autoReconnectError">
+                {{ autoReconnectError }}. Dokumen tetap tersimpan — hubungkan printer lalu kembali untuk mencetak.
+              </template>
+              <template v-else>
+                Connect to a printer first to print files.
+              </template>
+            </p>
           </div>
         </div>
-        <router-link to="/printer" class="btn btn-outline text-sm mt-3">
-          Go to Printer
-        </router-link>
+        <div class="flex gap-2 mt-3">
+          <router-link to="/printer" class="btn btn-outline text-sm">
+            {{ autoReconnectError ? 'Connect Printer' : 'Go to Printer' }}
+          </router-link>
+          <button
+            v-if="autoReconnectError"
+            @click="retryAutoReconnect"
+            class="btn bg-amber-100 text-amber-800 hover:bg-amber-200 text-sm"
+          >
+            Coba Lagi
+          </button>
+        </div>
       </div>
 
       <!-- Error Message -->
@@ -181,7 +255,7 @@ watch(() => incoming.job, () => {
               </p>
             </div>
           </div>
-          <button @click="clearFile" class="p-2 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-lg">
+          <button @click="handleClearFile" class="p-2 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-lg">
             <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
             </svg>

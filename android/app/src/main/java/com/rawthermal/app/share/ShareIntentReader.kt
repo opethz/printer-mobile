@@ -8,21 +8,23 @@ import android.util.Base64
 import android.util.Log
 import androidx.core.content.IntentCompat
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 
 /**
  * Turns an incoming share/view intent into a [SharedIntentPayload].
  *
- * NOTE: this file has not been compiled. The machine this was written on has only JDK 8/12
- * while Capacitor 8 requires JDK 17+, and compileSdk 35 is not installed. See
- * docs/plans/2026-09-29-rawbt-parity-analysis.md.
+ * Copies any shared `content://` stream straight into the app's cacheDir (falling back to
+ * in-memory bytes if caching fails) while the temporary URI permission is still valid.
  */
 object ShareIntentReader {
 
     private const val TAG = "ShareIntentReader"
+    private const val CACHE_SUBDIR = "incoming_share"
 
     /**
-     * Upper bound for a shared file. Everything is read into memory and then base64 encoded
-     * (~1.33x), so an unbounded read of a large PDF would be an out-of-memory crash rather
+     * Upper bound for a shared file. Everything is eventually base64 encoded (~1.33x) when
+     * handed to the WebView, so an unbounded read of a large PDF would be an OOM crash rather
      * than a failed print.
      */
     private const val MAX_FILE_BYTES = 25 * 1024 * 1024
@@ -39,8 +41,10 @@ object ShareIntentReader {
 
     private fun readSend(context: Context, intent: Intent): SharedIntentPayload? {
         // A share carrying both text and a stream is a file share whose text is only a
-        // description, so the stream wins. The TypeScript side makes the same choice.
+        // description, so the stream wins. Some apps (Shopee, file managers) attach the URI
+        // via clipData instead of EXTRA_STREAM, so fall back to clipData when EXTRA_STREAM is absent.
         val stream = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+            ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
         if (stream != null) {
             val fromStream = readUri(context, stream, intent.type)
             if (fromStream != null) return fromStream
@@ -59,14 +63,76 @@ object ShareIntentReader {
     private fun readUri(context: Context, uri: Uri?, mimeType: String?): SharedIntentPayload? {
         if (uri == null) return null
 
-        val bytes = readBytes(context, uri) ?: return null
+        // Prefer a concrete MIME type over wildcards such as "image/*" or "*/*".
+        val resolvedMime = mimeType
+            ?.takeIf { it.isNotBlank() && !it.endsWith("/*") && it != "*/*" }
+            ?: runCatching { context.contentResolver.getType(uri) }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+            ?: mimeType?.takeIf { it.isNotBlank() }
+            ?: "application/octet-stream"
 
+        val name = displayName(context, uri)
+
+        val cachedPath = copyToCache(context, uri)
+        if (cachedPath != null) {
+            return SharedIntentPayload(
+                name = name,
+                mimeType = resolvedMime,
+                cacheFilePath = cachedPath
+            )
+        }
+
+        // Fallback when writing to cacheDir fails: read straight into memory now.
+        val bytes = readBytes(context, uri) ?: return null
         return SharedIntentPayload(
-            name = displayName(context, uri),
-            mimeType = mimeType ?: context.contentResolver.getType(uri) ?: "application/octet-stream",
+            name = name,
+            mimeType = resolvedMime,
             // NO_WRAP keeps the string free of newlines; the TS parser tolerates them anyway.
             base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
         )
+    }
+
+    private fun copyToCache(context: Context, uri: Uri): String? {
+        var target: File? = null
+        return try {
+            val dir = File(context.cacheDir, CACHE_SUBDIR)
+            if (!dir.exists() && !dir.mkdirs()) {
+                return null
+            }
+
+            target = File(dir, "share_${System.nanoTime()}.bin")
+            val input = context.contentResolver.openInputStream(uri) ?: return null
+            input.use { stream ->
+                FileOutputStream(target).use { output ->
+                    val chunk = ByteArray(16 * 1024)
+                    var total = 0
+
+                    while (true) {
+                        val read = stream.read(chunk)
+                        if (read <= 0) break
+
+                        total += read
+                        if (total > MAX_FILE_BYTES) {
+                            Log.w(TAG, "Shared file exceeds $MAX_FILE_BYTES bytes, ignoring")
+                            target.delete()
+                            return null
+                        }
+                        output.write(chunk, 0, read)
+                    }
+                }
+            }
+
+            if (target.length() <= 0L) {
+                target.delete()
+                return null
+            }
+
+            target.absolutePath
+        } catch (e: Exception) {
+            target?.delete()
+            Log.e(TAG, "Failed to cache shared file: ${e.message}", e)
+            null
+        }
     }
 
     private fun readBytes(context: Context, uri: Uri): ByteArray? {

@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { usePrinterStore } from '@/stores/printer'
 import { useIncomingStore } from '@/stores/incoming'
 import { useBluetoothService } from '@/composables/useBluetooth'
+import { useFilePrint } from '@/composables/useFilePrint'
 import { buildIncomingJob } from '@/services/share/incoming'
 import {
   hasPendingPrintJobsNative,
@@ -17,6 +18,7 @@ import type { Printer, TransportDevice } from '@/types/printer'
 const router = useRouter()
 const printerStore = usePrinterStore()
 const incoming = useIncomingStore()
+const { hasFile: hasActiveFile, fileInfo: activeFileInfo } = useFilePrint()
 
 const {
   startScan,
@@ -195,6 +197,19 @@ onUnmounted(() => {
 
 <template>
   <div class="p-4 space-y-6">
+    <!-- Active File Session Banner -->
+    <div v-if="hasActiveFile && activeFileInfo && !hasPendingJob" class="card bg-blue-50 border-blue-200">
+      <div class="flex items-center justify-between gap-3 text-blue-800">
+        <div class="min-w-0">
+          <p class="font-medium text-sm">Dokumen siap dicetak</p>
+          <p class="text-xs text-blue-600 truncate">{{ activeFileInfo.name }} • {{ activeFileInfo.size }}</p>
+        </div>
+        <router-link to="/file-print" class="btn bg-blue-600 text-white hover:bg-blue-700 text-sm flex-shrink-0">
+          Buka File
+        </router-link>
+      </div>
+    </div>
+
     <!-- Pending Print Job Banner -->
     <div v-if="hasPendingJob" class="card bg-yellow-50 border-yellow-200">
       <div class="flex items-start gap-3 text-yellow-700">
@@ -436,9 +451,11 @@ onUnmounted(() => {
           <div class="flex items-center gap-2">
             <button
               @click="handleConnectSaved(printer)"
+              :disabled="printerStore.isConnecting"
               class="btn btn-outline text-sm py-1"
+              :class="{ 'opacity-50 cursor-not-allowed': printerStore.isConnecting }"
             >
-              Connect
+              {{ printerStore.isConnecting ? 'Connecting...' : 'Connect' }}
             </button>
             <button
               @click="printerStore.removeSavedPrinter(printer.id)"

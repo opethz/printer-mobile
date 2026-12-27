@@ -1,6 +1,8 @@
 import { onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useIncomingStore } from '@/stores/incoming'
+import { usePrinterStore } from '@/stores/printer'
+import { useBluetoothService } from '@/composables/useBluetooth'
 import { buildIncomingJob, type IncomingJobRequest } from '@/services/share/incoming'
 import {
   SHARED_INTENT_EVENT,
@@ -19,6 +21,8 @@ const PRINT_ROUTE = '/file-print'
 export function useIncomingJobs() {
   const router = useRouter()
   const incoming = useIncomingStore()
+  const printerStore = usePrinterStore()
+  const { autoReconnectLastPrinter } = useBluetoothService()
 
   /**
    * Validate, store, and navigate. Returns false when the document cannot be printed, in which
@@ -33,6 +37,13 @@ export function useIncomingJobs() {
     }
 
     incoming.set(result.job)
+
+    // Kick off the single-flight auto-reconnect immediately so it overlaps with route
+    // navigation and PDF thumbnail rendering. FilePrintView shares the same job key so it
+    // awaits the in-flight attempt instead of retrying a fast failure on mount.
+    if (!printerStore.isConnected) {
+      void autoReconnectLastPrinter(undefined, result.job)
+    }
 
     // Already on the print screen: the store change is enough, and pushing the current route
     // again would be a redundant navigation.

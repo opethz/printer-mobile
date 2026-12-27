@@ -4,11 +4,36 @@ import type { Printer, BluetoothDevice, ConnectionState, PrintJob } from '@/type
 import { syncPrinterConfigToNative, setCurrentPrinterNative } from '@/services/native/PrinterConfigBridge'
 import { useSettingsStore } from './settings'
 
+const LAST_PRINTER_STORAGE_KEY = 'lastConnectedPrinter'
+
+function normalizeStoredPrinter(raw: unknown): Printer | null {
+  if (!raw || typeof raw !== 'object') return null
+  const candidate = raw as Partial<Printer>
+  const address = typeof candidate.address === 'string' && candidate.address.length > 0
+    ? candidate.address
+    : typeof candidate.id === 'string' && candidate.id.length > 0
+      ? candidate.id
+      : null
+  if (!address) return null
+
+  return {
+    id: typeof candidate.id === 'string' && candidate.id.length > 0 ? candidate.id : address,
+    name: typeof candidate.name === 'string' && candidate.name.length > 0 ? candidate.name : 'Unknown Printer',
+    type: candidate.type === 'wifi' || candidate.type === 'usb' ? candidate.type : 'bluetooth',
+    address,
+    isConnected: false,
+    paperWidth: candidate.paperWidth === 80 ? 80 : 58,
+    transport: candidate.transport === 'classic' ? 'classic' : 'ble',
+    lastConnected: candidate.lastConnected ? new Date(candidate.lastConnected) : undefined
+  }
+}
+
 export const usePrinterStore = defineStore('printer', () => {
   // State
   const discoveredDevices = ref<BluetoothDevice[]>([])
   const savedPrinters = ref<Printer[]>([])
   const currentPrinter = ref<Printer | null>(null)
+  const lastPrinter = ref<Printer | null>(null)
   const connectionState = ref<ConnectionState>('disconnected')
   const isScanning = ref(false)
   const printQueue = ref<PrintJob[]>([])
@@ -100,25 +125,93 @@ export const usePrinterStore = defineStore('printer', () => {
     )
   }
 
+  function setLastPrinter(printer: Printer | null) {
+    const normalized = printer ? normalizeStoredPrinter({
+      ...printer,
+      lastConnected: printer.lastConnected ?? new Date()
+    }) : null
+    lastPrinter.value = normalized
+    if (typeof localStorage === 'undefined') return
+    if (normalized) {
+      localStorage.setItem(LAST_PRINTER_STORAGE_KEY, JSON.stringify({
+        ...normalized,
+        lastConnected: normalized.lastConnected?.toISOString() ?? new Date().toISOString()
+      }))
+    } else {
+      localStorage.removeItem(LAST_PRINTER_STORAGE_KEY)
+    }
+  }
+
+  function loadLastPrinter() {
+    if (typeof localStorage === 'undefined') return
+    try {
+      const stored = localStorage.getItem(LAST_PRINTER_STORAGE_KEY)
+      if (stored) {
+        const parsed = normalizeStoredPrinter(JSON.parse(stored))
+        if (parsed) {
+          lastPrinter.value = parsed
+          return
+        }
+      }
+    } catch {
+      // Fall back to savedPrinters below if stored JSON is corrupted.
+    }
+
+    // Backwards compatibility for installs that saved printers before lastConnectedPrinter existed.
+    if (savedPrinters.value.length > 0) {
+      const withTimestamp = savedPrinters.value
+        .map(p => normalizeStoredPrinter(p))
+        .filter((p): p is Printer => p !== null)
+      if (withTimestamp.length > 0) {
+        withTimestamp.sort((a, b) => (b.lastConnected?.getTime() ?? 0) - (a.lastConnected?.getTime() ?? 0))
+        lastPrinter.value = withTimestamp[0] ?? null
+        return
+      }
+    }
+
+    lastPrinter.value = null
+  }
+
   function loadSavedPrinters() {
+    if (typeof localStorage === 'undefined') return
     const saved = localStorage.getItem('savedPrinters')
     if (saved) {
-      savedPrinters.value = JSON.parse(saved)
+      try {
+        const parsed = JSON.parse(saved)
+        if (Array.isArray(parsed)) {
+          savedPrinters.value = parsed
+        }
+      } catch {
+        savedPrinters.value = []
+      }
+    }
+    if (!lastPrinter.value) {
+      loadLastPrinter()
     }
   }
 
   function removeSavedPrinter(printerId: string) {
     savedPrinters.value = savedPrinters.value.filter(p => p.id !== printerId)
-    localStorage.setItem('savedPrinters', JSON.stringify(savedPrinters.value))
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('savedPrinters', JSON.stringify(savedPrinters.value))
+    }
+    if (lastPrinter.value?.id === printerId) {
+      setLastPrinter(null)
+    }
     // Sync to native for Print Service
     syncToNative()
   }
+
+  // Hydrate persisted printers immediately so cold-start share auto-reconnect has metadata ready.
+  loadSavedPrinters()
+  loadLastPrinter()
 
   return {
     // State
     discoveredDevices,
     savedPrinters,
     currentPrinter,
+    lastPrinter,
     connectionState,
     isScanning,
     printQueue,
@@ -134,6 +227,7 @@ export const usePrinterStore = defineStore('printer', () => {
     addDiscoveredDevice,
     clearDiscoveredDevices,
     setCurrentPrinter,
+    setLastPrinter,
     setConnectionState,
     setScanning,
     setError,
@@ -142,6 +236,7 @@ export const usePrinterStore = defineStore('printer', () => {
     removePrintJob,
     savePrinter,
     loadSavedPrinters,
+    loadLastPrinter,
     removeSavedPrinter
   }
 })
